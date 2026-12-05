@@ -1,6 +1,12 @@
 # Terraform reutilizável: plan (PR) ou apply (merge na main ou release) de um ambiente do repositório infra.
-# Entra no GCP pela identidade sem chave (Workload Identity Federation). Quem pode usar cada conta está
-# definido em clobi-tech/infra, ambientes/ops/identidade-ci.tf.
+# Entra no GCP pela identidade sem chave (Workload Identity Federation). O GCP só entrega as contas do Terraform a
+# este arquivo, na main do clobi-tech/.github, chamado pelo clobi-tech/infra (identidade-ci.tf, no infra).
+#
+# A conta sai da ação e do ambiente, não de quem chama:
+#   plan  (dev ou prod) -> tf-plan, só leitura, sem trava no estado
+#   apply dev           -> tf-dev,  só a partir da main
+#   apply prod          -> tf-prod, só numa tag v* que já esteja na main
+# Ações fixadas pelo SHA do commit; o Dependabot propõe as atualizações.
 
 name: Terraform
 
@@ -16,9 +22,10 @@ on:
         required: true
         type: string
       conta:
-        description: "Conta de serviço do CI (tf-plan, tf-dev ou tf-prod @clobi-ops)."
-        required: true
+        description: "Obsoleto: a conta sai da ação e do ambiente. Se vier, tem de bater."
+        required: false
         type: string
+        default: ""
       versao_terraform:
         required: false
         type: string
@@ -33,29 +40,57 @@ jobs:
     name: ${{ inputs.acao }} ${{ inputs.ambiente }}
     runs-on: ubuntu-latest
     concurrency:
-      group: terraform-${{ github.repository }}-${{ inputs.ambiente }}
+      group: terraform-${{ github.repository }}-${{ inputs.ambiente }}-${{ inputs.acao }}
       cancel-in-progress: false
+    env:
+      ACAO: ${{ inputs.acao }}
+      AMBIENTE: ${{ inputs.ambiente }}
     defaults:
       run:
         working-directory: ambientes/${{ inputs.ambiente }}
     steps:
-      - name: Validar entradas
+      - name: Validar entradas e escolher a conta
+        id: conta
         working-directory: .
         env:
-          ACAO: ${{ inputs.acao }}
-          AMBIENTE: ${{ inputs.ambiente }}
+          CONTA_PEDIDA: ${{ inputs.conta }}
+          VERSAO: ${{ inputs.versao_terraform }}
         run: |
-          case "$ACAO" in plan|apply) ;; *) echo "acao inválida: $ACAO"; exit 1;; esac
           case "$AMBIENTE" in dev|prod) ;; *) echo "ambiente inválido: $AMBIENTE"; exit 1;; esac
+          case "$ACAO" in
+            plan)  conta=tf-plan ;;
+            apply) conta="tf-$AMBIENTE" ;;
+            *) echo "acao inválida: $ACAO"; exit 1;;
+          esac
+          email="$conta@clobi-ops.iam.gserviceaccount.com"
+          if [ -n "$CONTA_PEDIDA" ] && [ "$CONTA_PEDIDA" != "$email" ]; then
+            echo "conta pedida ($CONTA_PEDIDA) não bate com $ACAO $AMBIENTE ($email)"; exit 1
+          fi
+          echo "$VERSAO" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "versão inválida: $VERSAO"; exit 1; }
+          echo "email=$email" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
-      - uses: google-github-actions/auth@v3
+      - name: Conferir que o commit está na main
+        if: inputs.acao == 'apply'
+        working-directory: .
+        run: |
+          git fetch --no-tags --quiet origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD; then
+            echo "O commit $GITHUB_SHA não está na main: apply recusado."
+            echo "Uma release precisa apontar para um commit que já entrou na main por PR."
+            exit 1
+          fi
+
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
         with:
           workload_identity_provider: projects/47572078919/locations/global/workloadIdentityPools/github/providers/clobi-tech
-          service_account: ${{ inputs.conta }}
+          service_account: ${{ steps.conta.outputs.email }}
 
-      - uses: hashicorp/setup-terraform@v4
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
         with:
           terraform_version: ${{ inputs.versao_terraform }}
           terraform_wrapper: false
@@ -73,13 +108,16 @@ jobs:
       - name: Plan
         id: plan
         run: |
+          # O plan do PR usa a conta só de leitura, que não pode gravar a trava do estado.
+          trava=true
+          if [ "$ACAO" = "plan" ]; then trava=false; fi
           set +e
-          terraform plan -input=false -no-color -detailed-exitcode -out=tfplan > plan.txt 2>&1
+          terraform plan -input=false -no-color -lock="$trava" -detailed-exitcode -out=tfplan > plan.txt 2>&1
           codigo=$?
           set -e
           cat plan.txt
           {
-            echo "## Terraform ${{ inputs.acao }}: ${{ inputs.ambiente }}"
+            echo "## Terraform $ACAO: $AMBIENTE"
             echo
             echo '```'
             grep -E '^(Plan:|No changes|Error)' plan.txt || true
