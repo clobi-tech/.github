@@ -1,8 +1,10 @@
 # Publica uma ferramenta no Cloud Run (seção 8.1 do desenho).
 # - dev: qualquer branch da clobi-tech pode publicar (conta deploy-dev).
-# - prod: só numa release, tag v* (conta deploy-prod; o GCP recusa fora de uma tag v*).
-# A imagem vai para o Artifact Registry do clobi-ops. O serviço roda com a conta run-<servico>@clobi-<ambiente>,
-# criada no repositório infra junto com o serviço.
+# - prod: só numa tag v* que já esteja na main (conta deploy-prod; o GCP recusa fora de uma tag v*, e este
+#   arquivo recusa tag fora da main).
+# O GCP só entrega as contas de publicação a este arquivo, na main do clobi-tech/.github.
+# A imagem vai para o Artifact Registry do ambiente (imagens-dev ou imagens-prod, no clobi-ops), com tags imutáveis.
+# O serviço roda com a conta run-<servico>@clobi-<ambiente>, criada no repositório infra junto com o serviço.
 # Primeiro uso previsto: spacemati-web, na fase 2.
 
 name: Publicar no Cloud Run
@@ -50,44 +52,66 @@ jobs:
     outputs:
       url: ${{ steps.deploy.outputs.url }}
     env:
-      REGISTRO: southamerica-east1-docker.pkg.dev/clobi-ops/imagens
+      AMBIENTE: ${{ inputs.ambiente }}
+      SERVICO: ${{ inputs.servico }}
+      DIRETORIO: ${{ inputs.diretorio }}
+      REGIAO: ${{ inputs.regiao }}
+      MAX_INSTANCIAS: ${{ inputs.max_instancias }}
     steps:
       - name: Validar entradas
-        env:
-          AMBIENTE: ${{ inputs.ambiente }}
-          SERVICO: ${{ inputs.servico }}
         run: |
           case "$AMBIENTE" in dev|prod) ;; *) echo "ambiente inválido: $AMBIENTE"; exit 1;; esac
           echo "$SERVICO" | grep -Eq '^[a-z][a-z0-9-]{1,40}$' || { echo "nome de serviço inválido: $SERVICO"; exit 1; }
+          echo "$REGIAO" | grep -Eq '^[a-z]+-[a-z]+[0-9]$' || { echo "região inválida: $REGIAO"; exit 1; }
+          echo "$MAX_INSTANCIAS" | grep -Eq '^([1-9]|10)$' || { echo "max_instancias fora de 1 a 10: $MAX_INSTANCIAS"; exit 1; }
+          case "$DIRETORIO" in /*|*..*) echo "diretório inválido: $DIRETORIO"; exit 1;; esac
+          echo "REGISTRO=southamerica-east1-docker.pkg.dev/clobi-ops/imagens-$AMBIENTE" >> "$GITHUB_ENV"
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
-      - uses: google-github-actions/auth@v3
+      - name: Conferir que a release está na main
+        if: inputs.ambiente == 'prod'
+        run: |
+          git fetch --no-tags --quiet origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD; then
+            echo "O commit $GITHUB_SHA não está na main: publicação na produção recusada."
+            exit 1
+          fi
+
+      # A imagem é montada antes de entrar no GCP: o build roda o código da ferramenta e não deve ver credencial.
+      - name: Build da imagem
+        run: |
+          IMAGEM="$REGISTRO/$SERVICO:${GITHUB_SHA}"
+          docker build -t "$IMAGEM" "$DIRETORIO"
+          echo "IMAGEM=$IMAGEM" >> "$GITHUB_ENV"
+
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
         with:
           workload_identity_provider: projects/47572078919/locations/global/workloadIdentityPools/github/providers/clobi-tech
           service_account: deploy-${{ inputs.ambiente }}@clobi-ops.iam.gserviceaccount.com
 
-      - uses: google-github-actions/setup-gcloud@v3
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
 
-      - name: Build e envio da imagem
-        id: imagem
-        env:
-          SERVICO: ${{ inputs.servico }}
-          DIRETORIO: ${{ inputs.diretorio }}
+      - name: Enviar a imagem
         run: |
           gcloud auth configure-docker southamerica-east1-docker.pkg.dev --quiet
-          IMAGEM="$REGISTRO/$SERVICO:${GITHUB_SHA}"
-          docker build -t "$IMAGEM" "$DIRETORIO"
-          docker push "$IMAGEM"
-          echo "imagem=$IMAGEM" >> "$GITHUB_OUTPUT"
+          # Tags são imutáveis: se este commit já foi enviado (reexecução), usa a imagem que está lá.
+          if gcloud artifacts docker images describe "$IMAGEM" --quiet > /dev/null 2>&1; then
+            echo "A imagem $IMAGEM já existe; reaproveitando."
+          else
+            docker push "$IMAGEM"
+          fi
 
       - id: deploy
-        uses: google-github-actions/deploy-cloudrun@v3
+        uses: google-github-actions/deploy-cloudrun@2028e2d7d30a78c6910e0632e48dd561b064884d # v3.0.1
         with:
           service: ${{ inputs.servico }}
           project_id: clobi-${{ inputs.ambiente }}
           region: ${{ inputs.regiao }}
-          image: ${{ steps.imagem.outputs.imagem }}
+          image: ${{ env.IMAGEM }}
           flags: >-
             --service-account=run-${{ inputs.servico }}@clobi-${{ inputs.ambiente }}.iam.gserviceaccount.com
             --max-instances=${{ inputs.max_instancias }}
@@ -99,7 +123,5 @@ jobs:
       - name: Resumo
         env:
           URL: ${{ steps.deploy.outputs.url }}
-          SERVICO: ${{ inputs.servico }}
-          AMBIENTE: ${{ inputs.ambiente }}
         run: |
           echo "Publicado $SERVICO em $AMBIENTE: $URL" >> "$GITHUB_STEP_SUMMARY"
