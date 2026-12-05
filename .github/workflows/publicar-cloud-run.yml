@@ -99,4 +99,7 @@ jobs:
       - name: Resumo
         env:
           URL: ${{ steps.deploy.outputs.url }}
-        run: echo "Publicado ${{ inputs.servico }} em ${{ inputs.ambiente }}: $URL" >> "$GITHUB_STEP_SUMMARY"
+          SERVICO: ${{ inputs.servico }}
+          AMBIENTE: ${{ inputs.ambiente }}
+        run: |
+          echo "Publicado $SERVICO em $AMBIENTE: $URL" >> "$GITHUB_STEP_SUMMARY"
