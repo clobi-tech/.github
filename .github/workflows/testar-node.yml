@@ -1,0 +1,63 @@
+# Testes reutilizáveis para ferramentas em Node (Next.js, Vite, React).
+# Uso no repositório da ferramenta:
+#   jobs:
+#     testar:
+#       uses: clobi-tech/.github/.github/workflows/testar-node.yml@main
+#       with:
+#         diretorio: web        # opcional, padrão: raiz
+
+name: Testar (Node)
+
+on:
+  workflow_call:
+    inputs:
+      diretorio:
+        description: "Pasta do package.json."
+        required: false
+        type: string
+        default: "."
+      versao_node:
+        required: false
+        type: string
+        default: "22"
+      comando_teste:
+        required: false
+        type: string
+        default: "npm test"
+      comando_build:
+        description: "Vazio para pular o build."
+        required: false
+        type: string
+        default: "npm run build"
+
+permissions:
+  contents: read
+
+jobs:
+  testar:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.diretorio }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ inputs.versao_node }}
+          cache: npm
+          cache-dependency-path: ${{ inputs.diretorio }}/package-lock.json
+
+      - name: Instalar dependências
+        run: npm ci
+
+      - name: Testes
+        env:
+          COMANDO: ${{ inputs.comando_teste }}
+        run: bash -c "$COMANDO"
+
+      - name: Build
+        if: inputs.comando_build != ''
+        env:
+          COMANDO: ${{ inputs.comando_build }}
+        run: bash -c "$COMANDO"
