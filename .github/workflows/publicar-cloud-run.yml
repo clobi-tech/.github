@@ -75,8 +75,8 @@ jobs:
       - name: Conferir que a release está na main
         if: inputs.ambiente == 'prod'
         run: |
-          git fetch --no-tags --quiet origin main
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD; then
+          # O checkout (fetch-depth 0) já trouxe a main; sem credencial guardada, não há novo fetch aqui.
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
             echo "O commit $GITHUB_SHA não está na main: publicação na produção recusada."
             exit 1
           fi
