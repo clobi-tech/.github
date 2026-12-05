@@ -1,0 +1,105 @@
+# Publica uma ferramenta no Cloud Run (seção 8.1 do desenho).
+# - dev: qualquer branch da clobi-tech pode publicar (conta deploy-dev).
+# - prod: só numa release, tag v* (conta deploy-prod; o GCP recusa fora de uma tag v*).
+# A imagem vai para o Artifact Registry do clobi-ops. O serviço roda com a conta run-<servico>@clobi-<ambiente>,
+# criada no repositório infra junto com o serviço.
+# Primeiro uso previsto: spacemati-web, na fase 2.
+
+name: Publicar no Cloud Run
+
+on:
+  workflow_call:
+    inputs:
+      servico:
+        description: "Nome do serviço (ex.: spacemati-web)."
+        required: true
+        type: string
+      ambiente:
+        description: "dev ou prod."
+        required: true
+        type: string
+      diretorio:
+        description: "Pasta com o Dockerfile."
+        required: false
+        type: string
+        default: "."
+      regiao:
+        required: false
+        type: string
+        default: "southamerica-east1"
+      max_instancias:
+        required: false
+        type: number
+        default: 3
+    outputs:
+      url:
+        description: "Endereço do serviço publicado."
+        value: ${{ jobs.publicar.outputs.url }}
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publicar:
+    name: publicar ${{ inputs.servico }} (${{ inputs.ambiente }})
+    runs-on: ubuntu-latest
+    concurrency:
+      group: publicar-${{ inputs.servico }}-${{ inputs.ambiente }}
+      cancel-in-progress: false
+    outputs:
+      url: ${{ steps.deploy.outputs.url }}
+    env:
+      REGISTRO: southamerica-east1-docker.pkg.dev/clobi-ops/imagens
+    steps:
+      - name: Validar entradas
+        env:
+          AMBIENTE: ${{ inputs.ambiente }}
+          SERVICO: ${{ inputs.servico }}
+        run: |
+          case "$AMBIENTE" in dev|prod) ;; *) echo "ambiente inválido: $AMBIENTE"; exit 1;; esac
+          echo "$SERVICO" | grep -Eq '^[a-z][a-z0-9-]{1,40}$' || { echo "nome de serviço inválido: $SERVICO"; exit 1; }
+
+      - uses: actions/checkout@v7
+
+      - uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: projects/47572078919/locations/global/workloadIdentityPools/github/providers/clobi-tech
+          service_account: deploy-${{ inputs.ambiente }}@clobi-ops.iam.gserviceaccount.com
+
+      - uses: google-github-actions/setup-gcloud@v3
+
+      - name: Build e envio da imagem
+        id: imagem
+        env:
+          SERVICO: ${{ inputs.servico }}
+          DIRETORIO: ${{ inputs.diretorio }}
+        run: |
+          gcloud auth configure-docker southamerica-east1-docker.pkg.dev --quiet
+          IMAGEM="$REGISTRO/$SERVICO:${GITHUB_SHA}"
+          docker build -t "$IMAGEM" "$DIRETORIO"
+          docker push "$IMAGEM"
+          echo "imagem=$IMAGEM" >> "$GITHUB_OUTPUT"
+
+      - id: deploy
+        uses: google-github-actions/deploy-cloudrun@v3
+        with:
+          service: ${{ inputs.servico }}
+          project_id: clobi-${{ inputs.ambiente }}
+          region: ${{ inputs.regiao }}
+          image: ${{ steps.imagem.outputs.imagem }}
+          flags: >-
+            --service-account=run-${{ inputs.servico }}@clobi-${{ inputs.ambiente }}.iam.gserviceaccount.com
+            --max-instances=${{ inputs.max_instancias }}
+          labels: |-
+            produto=${{ inputs.servico }}
+            ambiente=${{ inputs.ambiente }}
+            versao=${{ github.sha }}
+
+      - name: Resumo
+        env:
+          URL: ${{ steps.deploy.outputs.url }}
+          SERVICO: ${{ inputs.servico }}
+          AMBIENTE: ${{ inputs.ambiente }}
+        run: |
+          echo "Publicado $SERVICO em $AMBIENTE: $URL" >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,100 @@
+# Terraform reutilizável: plan (PR) ou apply (merge na main ou release) de um ambiente do repositório infra.
+# Entra no GCP pela identidade sem chave (Workload Identity Federation). Quem pode usar cada conta está
+# definido em clobi-tech/infra, ambientes/ops/identidade-ci.tf.
+
+name: Terraform
+
+on:
+  workflow_call:
+    inputs:
+      ambiente:
+        description: "Pasta do ambiente dentro de ambientes/ (dev ou prod)."
+        required: true
+        type: string
+      acao:
+        description: "plan ou apply."
+        required: true
+        type: string
+      conta:
+        description: "Conta de serviço do CI (tf-plan, tf-dev ou tf-prod @clobi-ops)."
+        required: true
+        type: string
+      versao_terraform:
+        required: false
+        type: string
+        default: "1.17.2"
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  terraform:
+    name: ${{ inputs.acao }} ${{ inputs.ambiente }}
+    runs-on: ubuntu-latest
+    concurrency:
+      group: terraform-${{ github.repository }}-${{ inputs.ambiente }}
+      cancel-in-progress: false
+    defaults:
+      run:
+        working-directory: ambientes/${{ inputs.ambiente }}
+    steps:
+      - name: Validar entradas
+        working-directory: .
+        env:
+          ACAO: ${{ inputs.acao }}
+          AMBIENTE: ${{ inputs.ambiente }}
+        run: |
+          case "$ACAO" in plan|apply) ;; *) echo "acao inválida: $ACAO"; exit 1;; esac
+          case "$AMBIENTE" in dev|prod) ;; *) echo "ambiente inválido: $AMBIENTE"; exit 1;; esac
+
+      - uses: actions/checkout@v7
+
+      - uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: projects/47572078919/locations/global/workloadIdentityPools/github/providers/clobi-tech
+          service_account: ${{ inputs.conta }}
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ inputs.versao_terraform }}
+          terraform_wrapper: false
+
+      - name: Formatação
+        working-directory: .
+        run: terraform fmt -check -recursive
+
+      - name: Init
+        run: terraform init -input=false -lockfile=readonly
+
+      - name: Validate
+        run: terraform validate -no-color
+
+      - name: Plan
+        id: plan
+        run: |
+          set +e
+          terraform plan -input=false -no-color -detailed-exitcode -out=tfplan > plan.txt 2>&1
+          codigo=$?
+          set -e
+          cat plan.txt
+          {
+            echo "## Terraform ${{ inputs.acao }}: ${{ inputs.ambiente }}"
+            echo
+            echo '```'
+            grep -E '^(Plan:|No changes|Error)' plan.txt || true
+            echo '```'
+            echo
+            echo '<details><summary>Plano completo</summary>'
+            echo
+            echo '```'
+            terraform show -no-color tfplan 2>/dev/null | tail -c 60000 || cat plan.txt
+            echo '```'
+            echo '</details>'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$codigo" -eq 1 ]; then exit 1; fi
+          echo "mudancas=$([ "$codigo" -eq 2 ] && echo sim || echo nao)" >> "$GITHUB_OUTPUT"
+
+      - name: Apply
+        if: inputs.acao == 'apply' && steps.plan.outputs.mudancas == 'sim'
+        run: terraform apply -input=false -no-color tfplan
