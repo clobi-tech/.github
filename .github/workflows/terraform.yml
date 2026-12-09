@@ -6,6 +6,7 @@
 #   plan  (dev ou prod) -> tf-plan, só leitura, sem trava no estado
 #   apply dev           -> tf-dev,  só a partir da main
 #   apply prod          -> tf-prod, só numa tag v* que já esteja na main
+# Apply que apaga ou recria recurso só com [apagar] na mensagem do commit (título do PR no squash).
 # Ações fixadas pelo SHA do commit; o Dependabot propõe as atualizações.
 
 name: Terraform
@@ -132,6 +133,36 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           if [ "$codigo" -eq 1 ]; then exit 1; fi
           echo "mudancas=$([ "$codigo" -eq 2 ] && echo sim || echo nao)" >> "$GITHUB_OUTPUT"
+
+      # Trava contra acidente: o apply que apaga ou recria um recurso só passa se o commit (o título do PR, no squash)
+      # tiver [apagar]. No plan do PR, o aviso aparece no resumo antes do merge.
+      - name: Conferir se o plano apaga algo
+        if: steps.plan.outputs.mudancas == 'sim'
+        run: |
+          terraform show -json tfplan > plano.json
+          # Versão e release do Firebase Hosting são recriadas a cada mudança de caminhos, sem dado nenhum: não contam.
+          apagados=$(jq -r '.resource_changes[]
+            | select(.change.actions | index("delete"))
+            | select(.type != "google_firebase_hosting_version" and .type != "google_firebase_hosting_release")
+            | .address' plano.json)
+          if [ -z "$apagados" ]; then echo "O plano não apaga nada."; exit 0; fi
+          {
+            echo "### Este plano apaga ou recria:"
+            echo '```'
+            echo "$apagados"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "O plano apaga ou recria:"; echo "$apagados"
+          if [ "$ACAO" != "apply" ]; then
+            echo "::warning::O plano apaga ou recria recursos. O apply só passa com [apagar] no título do PR."
+            exit 0
+          fi
+          if git log -1 --format=%B "$GITHUB_SHA" | grep -qF '[apagar]'; then
+            echo "Commit com [apagar]: apply liberado."
+            exit 0
+          fi
+          echo "::error::Apply recusado: o plano apaga ou recria recursos e o commit não tem [apagar]."
+          exit 1
 
       - name: Apply
         if: inputs.acao == 'apply' && steps.plan.outputs.mudancas == 'sim'
